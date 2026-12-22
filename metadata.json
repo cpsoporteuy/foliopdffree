@@ -1,0 +1,6 @@
+{
+  "name": "FolioPDF Free",
+  "description": "Gestión y visualización rápida, simple y sin publicidad de documentos PDF con lectura fluida y original.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

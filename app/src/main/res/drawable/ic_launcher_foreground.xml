@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Subtle back sheet -->
+    <path
+        android:fillColor="#1B2330"
+        android:strokeColor="#5260A5FA"
+        android:strokeWidth="10"
+        android:strokeLineJoin="round"
+        android:pathData="M180,104 L356,104 C371,104 384,117 384,132 L384,364 C384,379 371,392 356,392 L180,392 C165,392 152,379 152,364 L152,132 C152,117 165,104 180,104 Z" />
+    <!-- Front chamfered document sheet -->
+    <path
+        android:fillColor="#1D2430"
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="16"
+        android:strokeLineJoin="round"
+        android:pathData="M156,128 L296,128 L358,190 L358,382 L334,406 L156,406 L132,382 L132,152 Z" />
+    <!-- Folded corner -->
+    <path
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="14"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M292,130 L292,194 L356,194" />
+    <!-- Document text lines -->
+    <path
+        android:strokeColor="#E8ECF2"
+        android:strokeWidth="18"
+        android:strokeLineCap="round"
+        android:pathData="M178,228 L280,228" />
+    <path
+        android:strokeColor="#939FAE"
+        android:strokeWidth="16"
+        android:strokeLineCap="round"
+        android:pathData="M178,272 L310,272" />
+    <path
+        android:strokeColor="#939FAE"
+        android:strokeWidth="16"
+        android:strokeLineCap="round"
+        android:pathData="M178,316 L292,316" />
+    <path
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="18"
+        android:strokeLineCap="round"
+        android:pathData="M178,360 L242,360" />
+</vector>

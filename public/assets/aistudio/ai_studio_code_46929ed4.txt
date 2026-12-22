@@ -1,0 +1,1293 @@
+// ============================================================================
+// FolioPdfApp.kt — FolioPDF completo en un solo archivo (Kotlin + Compose)
+// Paquete: com.foliopdf.app | minSdk 26 | targetSdk 35
+//
+// Dependencias necesarias en app/build.gradle.kts:
+//   Compose BOM (material3, ui, material-icons-extended)
+//   androidx.activity:activity-compose
+//   androidx.documentfile:documentfile
+//   androidx.room:room-runtime, room-ktx, ksp(room-compiler)
+//   androidx.datastore:datastore-preferences
+//   com.tom-roush:pdfbox-android:2.0.27.0
+//   org.jetbrains.kotlinx:kotlinx-coroutines-android
+//
+// AndroidManifest.xml:
+//   - Activity con LAUNCHER + VIEW (mimeType="application/pdf")
+//   - FileProvider con authorities="${applicationId}.fileprovider"
+// ============================================================================
+
+package com.foliopdf.app
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.print.*
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.preferencesDataStore
+import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
+import androidx.room.*
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.FileOutputStream
+import java.util.UUID
+
+// ============================================================================
+// 1. MODELOS
+// ============================================================================
+
+enum class ThemeMode { DARK, LIGHT, PEACH }
+enum class ReadMode { LIQUID, ORIGINAL }
+enum class LiquidFontFamily { SANS, SERIF }
+enum class LiquidTone { THEME, PEACH, SEPIA, SOFT_DARK }
+enum class LiquidAlign { LEFT, JUSTIFY }
+enum class ReflowBlockType { H1, H2, P, LI, PAGE_BREAK }
+
+data class PdfDocumentMeta(
+    val id: String,
+    val uriString: String,
+    val name: String,
+    val sizeBytes: Long,
+    val pageCount: Int,
+    val downloadedAt: Long,
+    val lastOpenedAt: Long,
+    val pinned: Boolean = false,
+    val lastPage: Int = 1,
+    val lastMode: ReadMode = ReadMode.LIQUID,
+    val folderName: String? = null
+)
+
+data class LiquidPreferences(
+    val defaultMode: ReadMode = ReadMode.LIQUID,
+    val fontScale: Float = 1.15f,
+    val lineHeight: Float = 1.65f,
+    val paragraphSpacing: Float = 1.05f,
+    val fontFamily: LiquidFontFamily = LiquidFontFamily.SANS,
+    val align: LiquidAlign = LiquidAlign.LEFT,
+    val tone: LiquidTone = LiquidTone.THEME,
+    val invertOriginalInDark: Boolean = true
+)
+
+data class ReflowBlock(
+    val id: String,
+    val type: ReflowBlockType,
+    val text: String,
+    val page: Int,
+    val listMarker: String? = null
+)
+
+data class DocumentOutlineItem(
+    val id: String,
+    val text: String,
+    val page: Int
+)
+
+data class LiquidDocumentData(
+    val blocks: List<ReflowBlock>,
+    val outline: List<DocumentOutlineItem>,
+    val hasExtractableText: Boolean
+)
+
+private fun cleanTitle(name: String): String =
+    name.removeSuffix(".pdf").removeSuffix(".PDF").replace('_', ' ').trim().ifEmpty { name }
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes <= 0L -> "0 KB"
+    bytes < 1024 * 1024 -> "${(bytes / 1024.0).coerceAtLeast(1.0).toInt()} KB"
+    else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
+// ============================================================================
+// 2. TEMA (Oscuro / Claro / Claro-Beige)
+// ============================================================================
+
+data class FolioPalette(
+    val canvas: Color,
+    val surface: Color,
+    val surfaceSubtle: Color,
+    val hairline: Color,
+    val ink: Color,
+    val inkMuted: Color,
+    val accent: Color
+)
+
+val DarkPalette = FolioPalette(
+    canvas = Color(0xFF0E1116),
+    surface = Color(0xFF151A22),
+    surfaceSubtle = Color(0xFF1D2430),
+    hairline = Color(0x17E8ECF2),
+    ink = Color(0xFFE8ECF2),
+    inkMuted = Color(0xFF939FAE),
+    accent = Color(0xFF60A5FA)
+)
+
+val LightPalette = FolioPalette(
+    canvas = Color(0xFFF6F7F9),
+    surface = Color(0xFFFFFFFF),
+    surfaceSubtle = Color(0xFFECEFF4),
+    hairline = Color(0x1714181F),
+    ink = Color(0xFF14181F),
+    inkMuted = Color(0xFF5A6475),
+    accent = Color(0xFF1D4ED8)
+)
+
+val PeachPalette = FolioPalette(
+    canvas = Color(0xFFF6E7D7),
+    surface = Color(0xFFFDF4EA),
+    surfaceSubtle = Color(0xFFECD8C5),
+    hairline = Color(0x247A4E33),
+    ink = Color(0xFF2E2018),
+    inkMuted = Color(0xFF705545),
+    accent = Color(0xFF9A5533)
+)
+
+val LocalFolioPalette = staticCompositionLocalOf { DarkPalette }
+
+@Composable
+fun FolioTheme(themeMode: ThemeMode, content: @Composable () -> Unit) {
+    val palette = when (themeMode) {
+        ThemeMode.DARK -> DarkPalette
+        ThemeMode.LIGHT -> LightPalette
+        ThemeMode.PEACH -> PeachPalette
+    }
+    val scheme = if (themeMode == ThemeMode.DARK) {
+        darkColorScheme(
+            primary = palette.accent,
+            background = palette.canvas,
+            surface = palette.surface,
+            onBackground = palette.ink,
+            onSurface = palette.ink
+        )
+    } else {
+        lightColorScheme(
+            primary = palette.accent,
+            background = palette.canvas,
+            surface = palette.surface,
+            onBackground = palette.ink,
+            onSurface = palette.ink
+        )
+    }
+    CompositionLocalProvider(LocalFolioPalette provides palette) {
+        MaterialTheme(colorScheme = scheme, content = content)
+    }
+}
+
+// ============================================================================
+// 3. PERSISTENCIA LOCAL (Room + DataStore)
+// ============================================================================
+
+@Entity(tableName = "documents")
+data class PdfDocumentEntity(
+    @PrimaryKey val id: String,
+    val uriString: String,
+    val name: String,
+    val sizeBytes: Long,
+    val pageCount: Int,
+    val downloadedAt: Long,
+    val lastOpenedAt: Long,
+    val pinned: Boolean,
+    val lastPage: Int,
+    val lastMode: String,
+    val folderName: String?
+)
+
+@Dao
+interface PdfDocumentDao {
+    @Query("SELECT * FROM documents ORDER BY pinned DESC, downloadedAt DESC")
+    fun observeAll(): Flow<List<PdfDocumentEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(doc: PdfDocumentEntity)
+
+    @Query("UPDATE documents SET pinned = :pinned WHERE id = :id")
+    suspend fun setPinned(id: String, pinned: Boolean)
+
+    @Query("UPDATE documents SET lastPage = :page, lastMode = :mode, lastOpenedAt = :openedAt WHERE id = :id")
+    suspend fun updateProgress(id: String, page: Int, mode: String, openedAt: Long)
+
+    @Query("DELETE FROM documents WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Database(entities = [PdfDocumentEntity::class], version = 1, exportSchema = false)
+abstract class FolioDatabase : RoomDatabase() {
+    abstract fun documentDao(): PdfDocumentDao
+
+    companion object {
+        @Volatile private var instance: FolioDatabase? = null
+        fun getInstance(context: Context): FolioDatabase =
+            instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    FolioDatabase::class.java,
+                    "folio_pdf_db"
+                ).build().also { instance = it }
+            }
+    }
+}
+
+private val Context.folioDataStore by preferencesDataStore(name = "folio_prefs")
+
+class PreferencesStore(private val context: Context) {
+    private object Keys {
+        val THEME = stringPreferencesKey("theme")
+        val DEFAULT_MODE = stringPreferencesKey("default_mode")
+        val FONT_SCALE = floatPreferencesKey("font_scale")
+        val LINE_HEIGHT = floatPreferencesKey("line_height")
+        val PARAGRAPH_SPACING = floatPreferencesKey("paragraph_spacing")
+        val FONT_FAMILY = stringPreferencesKey("font_family")
+        val ALIGN = stringPreferencesKey("align")
+        val TONE = stringPreferencesKey("tone")
+        val INVERT_DARK = booleanPreferencesKey("invert_dark")
+        val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+    }
+
+    val themeMode: Flow<ThemeMode> = context.folioDataStore.data.map { p ->
+        runCatching { ThemeMode.valueOf(p[Keys.THEME] ?: ThemeMode.DARK.name) }.getOrDefault(ThemeMode.DARK)
+    }
+
+    val onboardingDone: Flow<Boolean> = context.folioDataStore.data.map { p ->
+        p[Keys.ONBOARDING_DONE] ?: false
+    }
+
+    val liquidPreferences: Flow<LiquidPreferences> = context.folioDataStore.data.map { p ->
+        LiquidPreferences(
+            defaultMode = runCatching { ReadMode.valueOf(p[Keys.DEFAULT_MODE] ?: "LIQUID") }.getOrDefault(ReadMode.LIQUID),
+            fontScale = p[Keys.FONT_SCALE] ?: 1.15f,
+            lineHeight = p[Keys.LINE_HEIGHT] ?: 1.65f,
+            paragraphSpacing = p[Keys.PARAGRAPH_SPACING] ?: 1.05f,
+            fontFamily = runCatching { LiquidFontFamily.valueOf(p[Keys.FONT_FAMILY] ?: "SANS") }.getOrDefault(LiquidFontFamily.SANS),
+            align = runCatching { LiquidAlign.valueOf(p[Keys.ALIGN] ?: "LEFT") }.getOrDefault(LiquidAlign.LEFT),
+            tone = runCatching { LiquidTone.valueOf(p[Keys.TONE] ?: "THEME") }.getOrDefault(LiquidTone.THEME),
+            invertOriginalInDark = p[Keys.INVERT_DARK] ?: true
+        )
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) { context.folioDataStore.edit { it[Keys.THEME] = mode.name } }
+    suspend fun setOnboardingDone(done: Boolean) { context.folioDataStore.edit { it[Keys.ONBOARDING_DONE] = done } }
+    suspend fun updateLiquidPreferences(prefs: LiquidPreferences) {
+        context.folioDataStore.edit {
+            it[Keys.DEFAULT_MODE] = prefs.defaultMode.name
+            it[Keys.FONT_SCALE] = prefs.fontScale
+            it[Keys.LINE_HEIGHT] = prefs.lineHeight
+            it[Keys.PARAGRAPH_SPACING] = prefs.paragraphSpacing
+            it[Keys.FONT_FAMILY] = prefs.fontFamily.name
+            it[Keys.ALIGN] = prefs.align.name
+            it[Keys.TONE] = prefs.tone.name
+            it[Keys.INVERT_DARK] = prefs.invertOriginalInDark
+        }
+    }
+}
+
+// ============================================================================
+// 4. MOTOR PDF (Original con PdfRenderer + Fluido con PDFBox-Android)
+// ============================================================================
+
+class PdfEngine(private val context: Context) {
+    init {
+        PDFBoxResourceLoader.init(context.applicationContext)
+    }
+
+    suspend fun getPageCount(uri: Uri): Int = withContext(Dispatchers.IO) {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            PdfRenderer(pfd).use { it.pageCount }
+        } ?: 0
+    }
+
+    suspend fun renderPageBitmap(uri: Uri, pageIndex: Int, targetWidthPx: Int): Bitmap? =
+        withContext(Dispatchers.IO) {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (pageIndex !in 0 until renderer.pageCount) return@withContext null
+                    renderer.openPage(pageIndex).use { page ->
+                        val scale = targetWidthPx.toFloat() / page.width.toFloat()
+                        val w = (page.width * scale).toInt().coerceAtLeast(1)
+                        val h = (page.height * scale).toInt().coerceAtLeast(1)
+                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                            eraseColor(AndroidColor.WHITE)
+                            page.render(this, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun extractLiquidDocument(uri: Uri, maxPages: Int = 80): LiquidDocumentData =
+        withContext(Dispatchers.IO) {
+            val blocks = mutableListOf<ReflowBlock>()
+            val outline = mutableListOf<DocumentOutlineItem>()
+            var totalChars = 0
+            var counter = 0
+            val listRegex = Regex("^([•▪◦‣\\-–—*]|\\d{1,2}[.)])\\s+(.*)$")
+
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                PDDocument.load(stream).use { doc ->
+                    val count = minOf(doc.numberOfPages, maxPages)
+                    val stripper = PDFTextStripper()
+                    for (pageNum in 1..count) {
+                        if (pageNum > 1) {
+                            blocks += ReflowBlock("pb-$pageNum", ReflowBlockType.PAGE_BREAK, "Página $pageNum", pageNum)
+                        }
+                        stripper.startPage = pageNum
+                        stripper.endPage = pageNum
+                        val raw = stripper.getText(doc).orEmpty()
+                        totalChars += raw.count { !it.isWhitespace() }
+
+                        for (para in raw.split(Regex("\\r?\\n\\s*\\r?\\n"))) {
+                            val cleaned = para
+                                .replace(Regex("-\\s*\\r?\\n\\s*"), "")
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                            if (cleaned.isEmpty()) continue
+
+                            val m = listRegex.find(cleaned)
+                            when {
+                                m != null -> blocks += ReflowBlock(
+                                    id = "li-${++counter}",
+                                    type = ReflowBlockType.LI,
+                                    text = m.groupValues[2],
+                                    page = pageNum,
+                                    listMarker = if (m.groupValues[1].first().isDigit()) m.groupValues[1] else "•"
+                                )
+                                cleaned.length <= 72 && !cleaned.endsWith('.') -> {
+                                    val id = "h-${++counter}"
+                                    blocks += ReflowBlock(id, ReflowBlockType.H2, cleaned, pageNum)
+                                    outline += DocumentOutlineItem(id, cleaned, pageNum)
+                                }
+                                else -> blocks += ReflowBlock("b-${++counter}", ReflowBlockType.P, cleaned, pageNum)
+                            }
+                        }
+                    }
+                }
+            }
+            LiquidDocumentData(blocks, outline, hasExtractableText = totalChars >= 12)
+        }
+}
+
+// ============================================================================
+// 5. ACCIONES NATIVAS (Imprimir + Compartir)
+// ============================================================================
+
+object AndroidActions {
+    fun printPdf(context: Context, uri: Uri, displayName: String) {
+        val pm = context.getSystemService(Context.PRINT_SERVICE) as PrintManager
+        val adapter = object : PrintDocumentAdapter() {
+            override fun onLayout(
+                oldA: PrintAttributes?, newA: PrintAttributes,
+                cancel: CancellationSignal?, cb: LayoutResultCallback, extras: Bundle?
+            ) {
+                if (cancel?.isCanceled == true) { cb.onLayoutCancelled(); return }
+                cb.onLayoutFinished(
+                    PrintDocumentInfo.Builder(displayName)
+                        .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                        .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                        .build(),
+                    true
+                )
+            }
+            override fun onWrite(
+                pages: Array<out PageRange>?, dest: ParcelFileDescriptor,
+                cancel: CancellationSignal?, cb: WriteResultCallback
+            ) {
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(dest.fileDescriptor).use { input.copyTo(it) }
+                    }
+                    cb.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                } catch (e: Exception) {
+                    cb.onWriteFailed(e.message)
+                }
+            }
+        }
+        pm.print(displayName, adapter, null)
+    }
+
+    fun sharePdf(context: Context, uri: Uri, title: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Compartir PDF"))
+    }
+}
+
+// ============================================================================
+// 6. LOGO, BIENVENIDA Y GLOBOS DE GUÍA
+// ============================================================================
+
+@Composable
+fun FolioLogo(modifier: Modifier = Modifier, progress: Float = 1f) {
+    Canvas(modifier = modifier) {
+        val s = size.minDimension / 512f
+        val blue = Color(0xFF60A5FA)
+        drawRoundRect(Color(0xFF151A22), size = Size(512f * s, 512f * s), cornerRadius = CornerRadius(118f * s))
+        drawRoundRect(Color(0xFF1B2330), Offset(148f * s, 84f * s), Size(240f * s, 312f * s), CornerRadius(28f * s))
+        drawRoundRect(blue.copy(alpha = 0.32f), Offset(148f * s, 84f * s), Size(240f * s, 312f * s), CornerRadius(28f * s), style = Stroke(10f * s))
+
+        val front = Path().apply {
+            moveTo(152f * s, 108f * s); lineTo(304f * s, 108f * s); lineTo(372f * s, 176f * s)
+            lineTo(372f * s, 392f * s); lineTo(344f * s, 420f * s); lineTo(152f * s, 420f * s)
+            lineTo(124f * s, 392f * s); lineTo(124f * s, 136f * s); close()
+        }
+        drawPath(front, Color(0xFF1D2430))
+        drawPath(front, blue, style = Stroke(16f * s, join = StrokeJoin.Round))
+        drawPath(
+            Path().apply { moveTo(300f * s, 110f * s); lineTo(300f * s, 180f * s); lineTo(370f * s, 180f * s) },
+            blue, style = Stroke(14f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        fun seg(a: Float, b: Float) = ((progress - a) / (b - a)).coerceIn(0f, 1f)
+        val p1 = seg(0.15f, 0.55f); val p2 = seg(0.30f, 0.70f); val p3 = seg(0.45f, 0.85f); val p4 = seg(0.60f, 1.0f)
+        if (p1 > 0f) drawLine(Color(0xFFE8ECF2), Offset(174f * s, 218f * s), Offset((174f + 114f * p1) * s, 218f * s), 20f * s, StrokeCap.Round)
+        if (p2 > 0f) drawLine(Color(0xFF939FAE), Offset(174f * s, 268f * s), Offset((174f + 148f * p2) * s, 268f * s), 18f * s, StrokeCap.Round)
+        if (p3 > 0f) drawLine(Color(0xFF939FAE), Offset(174f * s, 318f * s), Offset((174f + 128f * p3) * s, 318f * s), 18f * s, StrokeCap.Round)
+        if (p4 > 0f) drawLine(blue, Offset(174f * s, 368f * s), Offset((174f + 72f * p4) * s, 368f * s), 20f * s, StrokeCap.Round)
+    }
+}
+
+@Composable
+fun WelcomeSplash(onComplete: () -> Unit) {
+    val palette = LocalFolioPalette.current
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        progress.animateTo(1f, tween(1050, easing = FastOutSlowInEasing))
+        delay(220)
+        onComplete()
+    }
+    Box(
+        modifier = Modifier.fillMaxSize().background(palette.canvas).clickable { onComplete() },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            FolioLogo(
+                modifier = Modifier.size(88.dp).scale(0.88f + 0.12f * progress.value).alpha(progress.value.coerceAtLeast(0.15f)),
+                progress = progress.value
+            )
+            Spacer(Modifier.height(18.dp))
+            Text("FolioPDF", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = palette.ink)
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.width(64.dp).height(3.dp).clip(RoundedCornerShape(99.dp)).background(palette.ink.copy(alpha = 0.12f))) {
+                Box(Modifier.fillMaxWidth(progress.value).height(3.dp).background(palette.accent))
+            }
+        }
+    }
+}
+
+@Composable
+fun OnboardingBubbles(onComplete: () -> Unit) {
+    val palette = LocalFolioPalette.current
+    val steps = listOf(
+        "Abre tus PDF" to "Toca «Abrir PDF» para añadir archivos desde tu equipo.",
+        "Lectura cómoda" to "Toca un documento para leer en modo fluido ampliable u original.",
+        "Organiza en un toque" to "Chincheta primero, luego carpeta y al final eliminar con confirmación.",
+        "Todo a mano" to "Busca por nombre, alterna Oscuro / Claro / Claro-Beige y abre opciones."
+    )
+    var index by remember { mutableIntStateOf(0) }
+    val floatY by rememberInfiniteTransition(label = "float").animateFloat(
+        initialValue = 0f, targetValue = -6f,
+        animationSpec = infiniteRepeatable(tween(1500, easing = EaseInOutSine), RepeatMode.Reverse),
+        label = "floatY"
+    )
+    val (title, body) = steps[index]
+    val isLast = index == steps.lastIndex
+
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)).clickable { onComplete() },
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier.padding(horizontal = 24.dp).offset(y = floatY.dp).clickable(enabled = false) {},
+            shape = RoundedCornerShape(20.dp),
+            color = palette.surface,
+            shadowElevation = 12.dp,
+            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.25f))
+        ) {
+            Column(Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.AutoAwesome, null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                    }
+                    IconButton(onClick = onComplete, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Outlined.Close, "Cerrar", tint = palette.inkMuted, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(body, fontSize = 13.sp, color = palette.inkMuted, lineHeight = 19.sp)
+                Spacer(Modifier.height(14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        steps.indices.forEach { i ->
+                            Box(
+                                Modifier.height(6.dp).width(if (i == index) 18.dp else 6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (i == index) palette.accent else palette.inkMuted.copy(alpha = 0.3f))
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!isLast) TextButton(onClick = onComplete) { Text("Omitir", color = palette.inkMuted, fontSize = 12.sp) }
+                        Button(
+                            onClick = { if (isLast) onComplete() else index++ },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.canvas),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) { Text(if (isLast) "Empezar" else "Siguiente", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. PANTALLA DE BIBLIOTECA ("Documentos recientes:")
+// ============================================================================
+
+@Composable
+fun LibraryScreen(
+    documents: List<PdfDocumentMeta>,
+    themeMode: ThemeMode,
+    onToggleTheme: () -> Unit,
+    onOpenOptions: () -> Unit,
+    onOpenFilePicker: () -> Unit,
+    onOpenDocument: (PdfDocumentMeta) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onOpenFolder: (PdfDocumentMeta) -> Unit,
+    onDeleteDocument: (String) -> Unit
+) {
+    val palette = LocalFolioPalette.current
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var docToDelete by remember { mutableStateOf<PdfDocumentMeta?>(null) }
+
+    val filtered = remember(documents, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) documents
+        else documents.filter { it.name.lowercase().contains(q) || cleanTitle(it.name).lowercase().contains(q) }
+    }
+
+    Scaffold(
+        containerColor = palette.canvas,
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = onOpenFilePicker,
+                containerColor = palette.accent,
+                contentColor = palette.canvas,
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.FolderOpen, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Abrir PDF", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (searchOpen) {
+                Row(
+                    Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { searchOpen = false; searchQuery = "" }) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Cerrar búsqueda", tint = palette.inkMuted)
+                    }
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Buscar PDF por nombre...", fontSize = 14.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
+            } else {
+                Row(
+                    Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FolioLogo(Modifier.size(28.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("FolioPDF", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = palette.ink)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { searchOpen = true }) {
+                            Icon(Icons.Outlined.Search, "Buscar", tint = palette.inkMuted)
+                        }
+                        IconButton(onClick = onToggleTheme) {
+                            val icon = when (themeMode) {
+                                ThemeMode.DARK -> Icons.Rounded.DarkMode
+                                ThemeMode.LIGHT -> Icons.Rounded.LightMode
+                                ThemeMode.PEACH -> Icons.Rounded.WbTwilight
+                            }
+                            Icon(icon, "Cambiar tema", tint = palette.inkMuted)
+                        }
+                        IconButton(onClick = onOpenOptions) {
+                            Icon(Icons.Outlined.MoreVert, "Opciones", tint = palette.inkMuted)
+                        }
+                    }
+                }
+            }
+
+            LazyColumn(
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item {
+                    Text(
+                        "Documentos recientes:",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.ink,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
+                if (filtered.isEmpty()) {
+                    item {
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(palette.surface).padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Outlined.Description, null, tint = palette.inkMuted, modifier = Modifier.size(36.dp))
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                if (searchQuery.isNotBlank()) "No hay coincidencias" else "Tu lista de recientes está vacía",
+                                fontWeight = FontWeight.SemiBold, color = palette.ink
+                            )
+                        }
+                    }
+                } else {
+                    items(filtered, key = { it.id }) { doc ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.surface)
+                                .clickable { onOpenDocument(doc) }.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(cleanTitle(doc.name), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${doc.pageCount} págs. · ${formatBytes(doc.sizeBytes)}" + if (doc.lastPage > 1) " · Pág. ${doc.lastPage}" else "",
+                                    fontSize = 12.sp, color = palette.inkMuted
+                                )
+                            }
+                            // Orden exacto: 1) Chincheta, 2) Carpeta, 3) Borrar
+                            IconButton(onClick = { onTogglePin(doc.id) }) {
+                                Icon(
+                                    if (doc.pinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+                                    "Anclar",
+                                    tint = if (doc.pinned) palette.accent else palette.inkMuted
+                                )
+                            }
+                            IconButton(onClick = { onOpenFolder(doc) }) {
+                                Icon(Icons.Outlined.Folder, "Carpeta", tint = palette.inkMuted)
+                            }
+                            IconButton(onClick = { docToDelete = doc }) {
+                                Icon(Icons.Outlined.Delete, "Eliminar", tint = palette.inkMuted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    docToDelete?.let { doc ->
+        AlertDialog(
+            onDismissRequest = { docToDelete = null },
+            containerColor = palette.surface,
+            title = { Text("¿Eliminar este archivo de recientes?", color = palette.ink) },
+            text = { Text(cleanTitle(doc.name), color = palette.inkMuted) },
+            dismissButton = { TextButton(onClick = { docToDelete = null }) { Text("Cancelar", color = palette.inkMuted) } },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteDocument(doc.id); docToDelete = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) { Text("Eliminar", color = Color.White) }
+            }
+        )
+    }
+}
+
+// ============================================================================
+// 8. LECTOR PDF (Modo Fluido + Modo Original)
+// ============================================================================
+
+@Composable
+fun ReaderScreen(
+    doc: PdfDocumentMeta,
+    pdfEngine: PdfEngine,
+    themeMode: ThemeMode,
+    readMode: ReadMode,
+    preferences: LiquidPreferences,
+    onModeChange: (ReadMode) -> Unit,
+    onPreferencesChange: (LiquidPreferences) -> Unit,
+    onOpenOptions: () -> Unit,
+    onTogglePin: (String) -> Unit,
+    onProgressChange: (Int, ReadMode) -> Unit,
+    onBack: () -> Unit
+) {
+    val palette = LocalFolioPalette.current
+    val uri = remember(doc.uriString) { Uri.parse(doc.uriString) }
+    var liquidData by remember(doc.id) { mutableStateOf<LiquidDocumentData?>(null) }
+    var loading by remember(doc.id) { mutableStateOf(true) }
+    var currentPage by remember(doc.id) { mutableIntStateOf(doc.lastPage.coerceAtLeast(1)) }
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var showOutline by remember { mutableStateOf(false) }
+
+    LaunchedEffect(doc.id) {
+        loading = true
+        liquidData = runCatching { pdfEngine.extractLiquidDocument(uri) }.getOrNull()
+        loading = false
+    }
+
+    LaunchedEffect(currentPage, readMode) {
+        onProgressChange(currentPage, readMode)
+    }
+
+    val effectivePeach = preferences.tone == LiquidTone.PEACH || (preferences.tone == LiquidTone.THEME && themeMode == ThemeMode.PEACH)
+    val readerBg = when {
+        effectivePeach -> Color(0xFFF6E7D7)
+        preferences.tone == LiquidTone.SEPIA -> Color(0xFFF4ECD8)
+        preferences.tone == LiquidTone.SOFT_DARK -> Color(0xFF11151B)
+        else -> palette.canvas
+    }
+    val readerInk = when {
+        effectivePeach -> Color(0xFF2E2018)
+        preferences.tone == LiquidTone.SEPIA -> Color(0xFF2C2113)
+        preferences.tone == LiquidTone.SOFT_DARK -> Color(0xFFDCE1E8)
+        else -> palette.ink
+    }
+    val invertColorFilter = remember {
+        ColorFilter.colorMatrix(
+            ColorMatrix(
+                floatArrayOf(
+                    -0.92f, 0f, 0f, 0f, 240f,
+                    0f, -0.92f, 0f, 0f, 240f,
+                    0f, 0f, -0.92f, 0f, 240f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
+    }
+
+    Scaffold(
+        containerColor = readerBg,
+        topBar = {
+            Row(
+                Modifier.fillMaxWidth().background(palette.surface).statusBarsPadding().height(56.dp).padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Volver", tint = palette.ink) }
+                Text(cleanTitle(doc.name), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, color = palette.ink, fontSize = 15.sp)
+                IconButton(onClick = { onTogglePin(doc.id) }) {
+                    Icon(if (doc.pinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin, "Anclar", tint = if (doc.pinned) palette.accent else palette.inkMuted)
+                }
+                IconButton(onClick = { showOutline = true }) {
+                    Icon(Icons.AutoMirrored.Outlined.FormatListBulleted, "Índice", tint = palette.inkMuted)
+                }
+                IconButton(onClick = onOpenOptions) {
+                    Icon(Icons.Outlined.MoreVert, "Opciones", tint = palette.inkMuted)
+                }
+            }
+        },
+        bottomBar = {
+            Column(Modifier.fillMaxWidth().background(palette.surface).navigationBarsPadding()) {
+                LinearProgressIndicator(
+                    progress = { (currentPage.toFloat() / doc.pageCount.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                    color = palette.accent,
+                    trackColor = palette.hairline
+                )
+                Row(
+                    Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(Modifier.clip(RoundedCornerShape(12.dp)).background(palette.surfaceSubtle).padding(3.dp)) {
+                        listOf(ReadMode.LIQUID to "Fluido", ReadMode.ORIGINAL to "Original").forEach { (m, label) ->
+                            val selected = m == readMode
+                            Box(
+                                Modifier.clip(RoundedCornerShape(9.dp))
+                                    .background(if (selected) palette.surface else Color.Transparent)
+                                    .clickable { onModeChange(m) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (selected) palette.accent else palette.inkMuted)
+                            }
+                        }
+                    }
+
+                    if (readMode == ReadMode.LIQUID) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { onPreferencesChange(preferences.copy(fontScale = (preferences.fontScale - 0.1f).coerceAtLeast(0.9f))) }) {
+                                Icon(Icons.Outlined.Remove, "Reducir letra", tint = palette.ink)
+                            }
+                            Text("${(preferences.fontScale * 100).toInt()} %", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                            IconButton(onClick = { onPreferencesChange(preferences.copy(fontScale = (preferences.fontScale + 0.1f).coerceAtMost(2.4f))) }) {
+                                Icon(Icons.Outlined.Add, "Agrandar letra", tint = palette.ink)
+                            }
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { zoom = (zoom - 0.25f).coerceAtLeast(0.75f) }) { Icon(Icons.Outlined.Remove, "Alejar", tint = palette.ink) }
+                            Text("${(zoom * 100).toInt()} %", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                            IconButton(onClick = { zoom = (zoom + 0.25f).coerceAtMost(2.5f) }) { Icon(Icons.Outlined.Add, "Acercar", tint = palette.ink) }
+                        }
+                    }
+                }
+            }
+        }
+    ) { padding ->
+        if (readMode == ReadMode.LIQUID) {
+            if (loading) {
+                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.accent)
+                }
+            } else {
+                val data = liquidData
+                if (data == null || !data.hasExtractableText) {
+                    Box(Modifier.fillMaxSize().padding(padding).padding(24.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Este PDF parece ser una imagen escaneada", fontWeight = FontWeight.SemiBold, color = readerInk)
+                            Spacer(Modifier.height(12.dp))
+                            Button(onClick = { onModeChange(ReadMode.ORIGINAL) }) { Text("Ver documento original") }
+                        }
+                    }
+                } else {
+                    val fontFam = if (preferences.fontFamily == LiquidFontFamily.SERIF) FontFamily.Serif else FontFamily.SansSerif
+                    val align = if (preferences.align == LiquidAlign.JUSTIFY) TextAlign.Justify else TextAlign.Start
+                    val baseSp = 16f * preferences.fontScale
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(padding)
+                            .pointerInput(preferences.fontScale) {
+                                detectTransformGestures { _, _, gestureZoom, _ ->
+                                    if (gestureZoom != 1f) {
+                                        val next = (preferences.fontScale * gestureZoom).coerceIn(0.9f, 2.4f)
+                                        onPreferencesChange(preferences.copy(fontScale = next))
+                                    }
+                                }
+                            },
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp)
+                    ) {
+                        items(data.blocks, key = { it.id }) { block ->
+                            LaunchedEffect(block.page) { currentPage = block.page }
+                            when (block.type) {
+                                ReflowBlockType.PAGE_BREAK -> {
+                                    HorizontalDivider(Modifier.padding(vertical = 18.dp), color = readerInk.copy(alpha = 0.14f))
+                                    Text(block.text, fontSize = 11.sp, color = readerInk.copy(alpha = 0.6f))
+                                }
+                                ReflowBlockType.H1, ReflowBlockType.H2 -> Text(
+                                    text = block.text,
+                                    fontFamily = fontFam,
+                                    fontSize = (baseSp * 1.24f).coerceAtMost(36f).sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = readerInk,
+                                    modifier = Modifier.padding(top = 14.dp, bottom = 6.dp)
+                                )
+                                ReflowBlockType.LI -> Row(Modifier.padding(bottom = (preferences.paragraphSpacing * 8).dp)) {
+                                    Text("${block.listMarker ?: "•"}  ", fontFamily = fontFam, fontSize = baseSp.sp, color = readerInk.copy(alpha = 0.7f))
+                                    Text(block.text, fontFamily = fontFam, fontSize = baseSp.sp, lineHeight = (baseSp * preferences.lineHeight).sp, textAlign = align, color = readerInk)
+                                }
+                                ReflowBlockType.P -> Text(
+                                    text = block.text,
+                                    fontFamily = fontFam,
+                                    fontSize = baseSp.sp,
+                                    lineHeight = (baseSp * preferences.lineHeight).sp,
+                                    textAlign = align,
+                                    color = readerInk,
+                                    modifier = Modifier.padding(bottom = (preferences.paragraphSpacing * 14).dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding).background(readerBg),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items((0 until doc.pageCount.coerceAtLeast(1)).toList()) { pageIdx ->
+                    var bitmap by remember(doc.id, pageIdx, zoom) { mutableStateOf<Bitmap?>(null) }
+                    LaunchedEffect(doc.id, pageIdx, zoom) {
+                        currentPage = pageIdx + 1
+                        bitmap = pdfEngine.renderPageBitmap(uri, pageIdx, (1080 * zoom).toInt())
+                    }
+                    bitmap?.let { bmp ->
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Página ${pageIdx + 1}",
+                            contentScale = ContentScale.FillWidth,
+                            colorFilter = if (themeMode == ThemeMode.DARK && preferences.invertOriginalInDark) invertColorFilter else null,
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                        )
+                    } ?: Box(Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(8.dp)).background(palette.surface), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = palette.accent)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showOutline) {
+        AlertDialog(
+            onDismissRequest = { showOutline = false },
+            containerColor = palette.surface,
+            title = { Text("Índice del documento", color = palette.ink) },
+            text = {
+                val itemsList = liquidData?.outline.orEmpty()
+                if (itemsList.isEmpty()) {
+                    Text("Página actual: $currentPage de ${doc.pageCount}", color = palette.inkMuted)
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                        items(itemsList, key = { it.id }) { item ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable { currentPage = item.page; showOutline = false }.padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(item.text, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = palette.ink)
+                                Spacer(Modifier.width(8.dp))
+                                Text("${item.page}", color = palette.accent, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showOutline = false }) { Text("Cerrar", color = palette.accent) } }
+        )
+    }
+}
+
+// ============================================================================
+// 9. HOJA DE OPCIONES Y ACERCA DE (cpsoporteuy@gmail.com)
+// ============================================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OptionsSheet(
+    themeMode: ThemeMode,
+    preferences: LiquidPreferences,
+    hasActiveDoc: Boolean,
+    onDismiss: () -> Unit,
+    onSetTheme: (ThemeMode) -> Unit,
+    onUpdatePrefs: (LiquidPreferences) -> Unit,
+    onOpenFile: () -> Unit,
+    onOpenFolder: () -> Unit,
+    onPrint: () -> Unit,
+    onShare: () -> Unit,
+    onStartTour: () -> Unit
+) {
+    val palette = LocalFolioPalette.current
+    var tab by remember { mutableIntStateOf(0) } // 0 = Opciones, 1 = Acerca de
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = palette.surface) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(palette.surfaceSubtle).padding(4.dp)) {
+                listOf(0 to "Opciones", 1 to "Acerca de").forEach { (i, label) ->
+                    Box(
+                        Modifier.clip(RoundedCornerShape(9.dp))
+                            .background(if (tab == i) palette.surface else Color.Transparent)
+                            .clickable { tab = i }
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) { Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (tab == i) palette.ink else palette.inkMuted) }
+                }
+            }
+
+            Spacer(Modifier.height(18.dp))
+
+            if (tab == 0) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    @Composable
+                    fun QuickBtn(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
+                        Column(
+                            Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(palette.surfaceSubtle)
+                                .clickable { onDismiss(); onClick() }.padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(icon, null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.height(4.dp))
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                        }
+                    }
+                    QuickBtn(Icons.Outlined.FolderOpen, "Abrir", onOpenFile)
+                    QuickBtn(Icons.Outlined.Folder, "Carpeta", onOpenFolder)
+                    QuickBtn(Icons.Outlined.Print, "Imprimir", onPrint)
+                    QuickBtn(Icons.Outlined.Share, "Compartir", onShare)
+                }
+
+                Spacer(Modifier.height(18.dp))
+                Text("Modo de pantalla", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.ink)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(palette.surfaceSubtle).padding(4.dp)) {
+                    listOf(ThemeMode.DARK to "Oscuro", ThemeMode.LIGHT to "Claro", ThemeMode.PEACH to "Claro-Beige").forEach { (m, label) ->
+                        Box(
+                            Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
+                                .background(if (themeMode == m) palette.surface else Color.Transparent)
+                                .clickable { onSetTheme(m) }.padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) { Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (themeMode == m) palette.ink else palette.inkMuted) }
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Invertir páginas en modo oscuro", fontSize = 13.sp, color = palette.ink)
+                    Switch(
+                        checked = preferences.invertOriginalInDark,
+                        onCheckedChange = { onUpdatePrefs(preferences.copy(invertOriginalInDark = it)) }
+                    )
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FolioLogo(Modifier.size(52.dp))
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text("FolioPDF", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = palette.ink)
+                        Text("Versión 1.0 · Lector PDF nativo", fontSize = 12.sp, color = palette.inkMuted)
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = palette.hairline)
+                Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Contacto del autor", fontSize = 13.sp, color = palette.inkMuted)
+                    Text("cpsoporteuy@gmail.com", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.accent)
+                }
+                HorizontalDivider(color = palette.hairline)
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    onClick = { onDismiss(); onStartTour() },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceSubtle, contentColor = palette.ink)
+                ) {
+                    Icon(Icons.Outlined.AutoAwesome, null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Ver guía rápida", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 10. MAIN ACTIVITY
+// ============================================================================
+
+class MainActivity : ComponentActivity() {
+    private lateinit var db: FolioDatabase
+    private lateinit var prefs: PreferencesStore
+    private lateinit var pdfEngine: PdfEngine
+
+    private val openPdfLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            lifecycleScope.launch { importFromUri(uri) }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        db = FolioDatabase.getInstance(this)
+        prefs = PreferencesStore(this)
+        pdfEngine = PdfEngine(this)
+
+        if (intent?.action == Intent.ACTION_VIEW) {
+            intent.data?.let { uri -> lifecycleScope.launch { importFromUri(uri) } }
+        }
+
+        setContent {
+            val context = LocalContext.current
+            val scope = rememberCoroutineScope()
+            val themeMode by prefs.themeMode.collectAsState(initial = ThemeMode.DARK)
+            val liquidPrefs by prefs.liquidPreferences.collectAsState(initial = LiquidPreferences())
+            val onboardingDone by prefs.onboardingDone.collectAsState(initial = true)
+            val entities by db.documentDao().observeAll().collectAsState(initial = emptyList())
+
+            var showWelcome by remember { mutableStateOf(true) }
+            var showTour by remember { mutableStateOf(false) }
+            var showOptions by remember { mutableStateOf(false) }
+            var activeDocId by remember { mutableStateOf<String?>(null) }
+            var activeMode by remember { mutableStateOf(ReadMode.LIQUID) }
+
+            val docs = remember(entities) {
+                entities.map {
+                    PdfDocumentMeta(
+                        id = it.id, uriString = it.uriString, name = it.name,
+                        sizeBytes = it.sizeBytes, pageCount = it.pageCount,
+                        downloadedAt = it.downloadedAt, lastOpenedAt = it.lastOpenedAt,
+                        pinned = it.pinned, lastPage = it.lastPage,
+                        lastMode = runCatching { ReadMode.valueOf(it.lastMode) }.getOrDefault(ReadMode.LIQUID),
+                        folderName = it.folderName
+                    )
+                }
+            }
+            val activeDoc = docs.firstOrNull { it.id == activeDocId }
+
+            FolioTheme(themeMode = themeMode) {
+                Box(Modifier.fillMaxSize()) {
+                    if (activeDoc != null) {
+                        ReaderScreen(
+                            doc = activeDoc,
+                            pdfEngine = pdfEngine,
+                            themeMode = themeMode,
+                            readMode = activeMode,
+                            preferences = liquidPrefs,
+                            onModeChange = { activeMode = it },
+                            onPreferencesChange = { next -> scope.launch { prefs.updateLiquidPreferences(next) } },
+                            onOpenOptions = { showOptions = true },
+                            onTogglePin = { id ->
+                                docs.firstOrNull { it.id == id }?.let { d ->
+                                    scope.launch { db.documentDao().setPinned(id, !d.pinned) }
+                                }
+                            },
+                            onProgressChange = { page, mode ->
+                                scope.launch { db.documentDao().updateProgress(activeDoc.id, page, mode.name, System.currentTimeMillis()) }
+                            },
+                            onBack = { activeDocId = null }
+                        )
+                    } else {
+                        LibraryScreen(
+                            documents = docs,
+                            themeMode = themeMode,
+                            onToggleTheme = {
+                                val next = when (themeMode) {
+                                    ThemeMode.DARK -> ThemeMode.LIGHT
+                                    ThemeMode.LIGHT -> ThemeMode.PEACH
+                                    ThemeMode.PEACH -> ThemeMode.DARK
+                                }
+                                scope.launch { prefs.setThemeMode(next) }
+                            },
+                            onOpenOptions = { showOptions = true },
+                            onOpenFilePicker = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                            onOpenDocument = { doc ->
+                                activeMode = doc.lastMode
+                                activeDocId = doc.id
+                            },
+                            onTogglePin = { id ->
+                                docs.firstOrNull { it.id == id }?.let { d ->
+                                    scope.launch { db.documentDao().setPinned(id, !d.pinned) }
+                                }
+                            },
+                            onOpenFolder = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                            onDeleteDocument = { id ->
+                                if (activeDocId == id) activeDocId = null
+                                scope.launch { db.documentDao().deleteById(id) }
+                            }
+                        )
+                    }
+
+                    if (showOptions) {
+                        OptionsSheet(
+                            themeMode = themeMode,
+                            preferences = liquidPrefs,
+                            hasActiveDoc = activeDoc != null,
+                            onDismiss = { showOptions = false },
+                            onSetTheme = { m -> scope.launch { prefs.setThemeMode(m) } },
+                            onUpdatePrefs = { p -> scope.launch { prefs.updateLiquidPreferences(p) } },
+                            onOpenFile = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                            onOpenFolder = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                            onPrint = {
+                                activeDoc?.let { AndroidActions.printPdf(context, Uri.parse(it.uriString), it.name) }
+                            },
+                            onShare = {
+                                activeDoc?.let { AndroidActions.sharePdf(context, Uri.parse(it.uriString), cleanTitle(it.name)) }
+                            },
+                            onStartTour = { activeDocId = null; showTour = true }
+                        )
+                    }
+
+                    if (showWelcome) {
+                        WelcomeSplash {
+                            showWelcome = false
+                            if (!onboardingDone) showTour = true
+                        }
+                    } else if (showTour && activeDoc == null) {
+                        OnboardingBubbles {
+                            showTour = false
+                            scope.launch { prefs.setOnboardingDone(true) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun importFromUri(uri: Uri) {
+        val docFile = DocumentFile.fromSingleUri(this, uri)
+        val count = runCatching { pdfEngine.getPageCount(uri) }.getOrDefault(1)
+        val now = System.currentTimeMillis()
+        db.documentDao().upsert(
+            PdfDocumentEntity(
+                id = "doc-${UUID.randomUUID()}",
+                uriString = uri.toString(),
+                name = docFile?.name ?: "documento.pdf",
+                sizeBytes = docFile?.length() ?: 0L,
+                pageCount = count,
+                downloadedAt = now,
+                lastOpenedAt = now,
+                pinned = false,
+                lastPage = 1,
+                lastMode = ReadMode.LIQUID.name,
+                folderName = null
+            )
+        )
+    }
+}
