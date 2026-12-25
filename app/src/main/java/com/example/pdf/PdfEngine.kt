@@ -42,7 +42,7 @@ class PdfEngine(private val context: Context) {
         pageIndex: Int,
         targetWidthPx: Int
     ): Bitmap? = withContext(Dispatchers.IO) {
-        val clampedWidth = targetWidthPx.coerceIn(320, 2600)
+        val clampedWidth = targetWidthPx.coerceIn(320, 3200)
         val cacheKey = "${uri}#${pageIndex}@${clampedWidth}"
         bitmapCache.get(cacheKey)?.let { cached ->
             if (!cached.isRecycled) return@withContext cached
@@ -79,10 +79,15 @@ class PdfEngine(private val context: Context) {
         val outline = mutableListOf<DocumentOutlineItem>()
         var totalChars = 0
         var counter = 0
+
         val listRegex = Regex("^([•▪◦‣\\-–—*]|\\d{1,2}[.)])\\s+(.*)$")
-        val paragraphBreakRegex = Regex("\\r?\\n\\s*\\r?\\n")
-        val hyphenBreakRegex = Regex("-\\s*\\r?\\n\\s*")
+        val numberedHeadingRegex = Regex("^(\\d+(?:\\.\\d+){0,3})\\.?\\s+[A-ZÁÉÍÓÚÑ].*")
+        val majorHeadingKeywordRegex = Regex(
+            "^(CAP[IÍ]TULO|TEMA|SECCI[ÓO]N|UNIDAD|PARTE|ANEXO|[IÍ]NDICE|RESUMEN|INTRODUCCI[ÓO]N|CONCLUSI[ÓO]N|CHAPTER|SECTION|PART|APPENDIX)\\b.*",
+            RegexOption.IGNORE_CASE
+        )
         val whitespaceRegex = Regex("\\s+")
+        val pageNumberOnlyRegex = Regex("^\\d{1,4}$")
 
         context.contentResolver.openInputStream(uri)?.use { stream ->
             PDDocument.load(stream).use { doc ->
@@ -99,54 +104,117 @@ class PdfEngine(private val context: Context) {
                     }
                     stripper.startPage = pageNum
                     stripper.endPage = pageNum
-                    val raw = stripper.getText(doc).orEmpty()
+                    val raw = stripper.getText(doc).orEmpty().replace("\r\n", "\n")
                     totalChars += raw.count { !it.isWhitespace() }
 
-                    for (para in raw.split(paragraphBreakRegex)) {
-                        val cleaned = para
-                            .replace(hyphenBreakRegex, "")
-                            .replace(whitespaceRegex, " ")
-                            .trim()
-                        if (cleaned.isEmpty()) continue
+                    val lines = raw.split('\n')
+                    val paragraphBuffer = StringBuilder()
 
-                        val match = listRegex.find(cleaned)
-                        when {
-                            match != null -> {
-                                val markerRaw = match.groupValues[1]
-                                blocks += ReflowBlock(
-                                    id = "li-${++counter}",
-                                    type = ReflowBlockType.LI,
-                                    text = match.groupValues[2],
-                                    page = pageNum,
-                                    listMarker = if (markerRaw.first().isDigit()) markerRaw else "•"
-                                )
-                            }
-                            cleaned.length <= 72 && !cleaned.endsWith('.') && cleaned.any { it.isLetter() } -> {
-                                val id = "h-${++counter}"
-                                val blockIdx = blocks.size
-                                blocks += ReflowBlock(
-                                    id = id,
-                                    type = ReflowBlockType.H2,
-                                    text = cleaned,
-                                    page = pageNum
-                                )
-                                outline += DocumentOutlineItem(
-                                    id = id,
-                                    text = cleaned,
-                                    page = pageNum,
-                                    blockIndex = blockIdx
-                                )
-                            }
-                            else -> {
-                                blocks += ReflowBlock(
-                                    id = "b-${++counter}",
-                                    type = ReflowBlockType.P,
-                                    text = cleaned,
-                                    page = pageNum
-                                )
-                            }
+                    fun flushParagraph() {
+                        val text = paragraphBuffer.toString().replace(whitespaceRegex, " ").trim()
+                        paragraphBuffer.clear()
+                        if (text.isEmpty()) return
+                        val match = listRegex.find(text)
+                        if (match != null) {
+                            val markerRaw = match.groupValues[1]
+                            blocks += ReflowBlock(
+                                id = "li-${++counter}",
+                                type = ReflowBlockType.LI,
+                                text = match.groupValues[2],
+                                page = pageNum,
+                                listMarker = if (markerRaw.first().isDigit()) markerRaw else "•"
+                            )
+                        } else {
+                            blocks += ReflowBlock(
+                                id = "b-${++counter}",
+                                type = ReflowBlockType.P,
+                                text = text,
+                                page = pageNum
+                            )
                         }
                     }
+
+                    for (i in lines.indices) {
+                        val line = lines[i].replace(whitespaceRegex, " ").trim()
+                        if (line.isEmpty()) {
+                            flushParagraph()
+                            continue
+                        }
+                        if (pageNumberOnlyRegex.matches(line)) {
+                            continue
+                        }
+
+                        val prevBlank = i == 0 || lines[i - 1].isBlank()
+                        val nextBlank = i == lines.lastIndex || lines[i + 1].isBlank()
+                        val nextLine = lines.getOrNull(i + 1)?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+
+                        val listMatch = listRegex.find(line)
+                        if (listMatch != null && !numberedHeadingRegex.matches(line)) {
+                            flushParagraph()
+                            val markerRaw = listMatch.groupValues[1]
+                            blocks += ReflowBlock(
+                                id = "li-${++counter}",
+                                type = ReflowBlockType.LI,
+                                text = listMatch.groupValues[2],
+                                page = pageNum,
+                                listMarker = if (markerRaw.first().isDigit()) markerRaw else "•"
+                            )
+                            continue
+                        }
+
+                        val letters = line.filter { it.isLetter() }
+                        val isAllCaps = letters.length >= 3 && letters.all { it.isUpperCase() }
+                        val endsSentencePunctuation = line.endsWith('.') || line.endsWith(',') || line.endsWith(';')
+                        val looksMajorKeyword = majorHeadingKeywordRegex.matches(line)
+                        val looksNumberedHeading = numberedHeadingRegex.matches(line) && line.length <= 76 && !line.endsWith('.')
+                        val startsWithUpper = line.firstOrNull()?.isUpperCase() == true
+                        val nextStartsNewThought = nextBlank || nextLine.firstOrNull()?.isUpperCase() == true
+
+                        val isH1 = line.length in 3..76 &&
+                            !line.endsWith(',') &&
+                            !line.endsWith(';') &&
+                            (looksMajorKeyword || (isAllCaps && !line.endsWith('.')) || (pageNum == 1 && counter == 0 && line.length <= 64 && !endsSentencePunctuation))
+
+                        val isH2 = !isH1 &&
+                            line.length in 3..72 &&
+                            letters.isNotEmpty() &&
+                            !endsSentencePunctuation &&
+                            (looksNumberedHeading || (startsWithUpper && (prevBlank || nextBlank || (line.length <= 50 && nextStartsNewThought))))
+
+                        if (isH1 || isH2) {
+                            flushParagraph()
+                            val blockType = if (isH1) ReflowBlockType.H1 else ReflowBlockType.H2
+                            val id = "h-${++counter}"
+                            val blockIdx = blocks.size
+                            blocks += ReflowBlock(
+                                id = id,
+                                type = blockType,
+                                text = line,
+                                page = pageNum
+                            )
+                            outline += DocumentOutlineItem(
+                                id = id,
+                                text = line,
+                                page = pageNum,
+                                blockIndex = blockIdx
+                            )
+                            continue
+                        }
+
+                        if (paragraphBuffer.isEmpty()) {
+                            paragraphBuffer.append(line)
+                        } else if (paragraphBuffer.endsWith("-")) {
+                            paragraphBuffer.deleteCharAt(paragraphBuffer.length - 1)
+                            paragraphBuffer.append(line)
+                        } else {
+                            paragraphBuffer.append(' ').append(line)
+                        }
+
+                        if (line.endsWith('.') && nextLine.isNotEmpty() && nextLine.first().isUpperCase() && line.length < 58) {
+                            flushParagraph()
+                        }
+                    }
+                    flushParagraph()
                 }
             }
         }

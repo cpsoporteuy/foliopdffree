@@ -20,7 +20,9 @@ data class PdfDocumentMeta(
     val pinned: Boolean = false,
     val lastPage: Int = 1,
     val lastMode: ReadMode = ReadMode.LIQUID,
-    val folderName: String? = null
+    val folderName: String? = null,
+    val processed: Boolean = false,
+    val sortOrder: Int = 0
 )
 
 data class LiquidPreferences(

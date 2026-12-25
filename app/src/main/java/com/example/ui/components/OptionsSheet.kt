@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Print
@@ -319,7 +320,43 @@ fun OptionsSheet(
                     )
                 }
                 HorizontalDivider(color = palette.hairline)
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = stringResource(R.string.about_features_title),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.ink
+                )
+                Spacer(Modifier.height(8.dp))
+                listOf(
+                    R.string.about_feature_reader,
+                    R.string.about_feature_temp,
+                    R.string.about_feature_tick,
+                    R.string.about_feature_menu,
+                    R.string.about_feature_order
+                ).forEach { strRes ->
+                    Row(
+                        modifier = Modifier.padding(bottom = 6.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(14.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(strRes),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = palette.inkMuted
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = {
                         onDismiss()
